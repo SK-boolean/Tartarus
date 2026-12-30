@@ -1,0 +1,147 @@
+"""Tests for the retention cleanup job, using a 1-minute retention period."""
+
+import asyncio
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from app.config import Settings, settings
+from app.main import app
+from app.workers.cleanup import CleanupReport, run_cleanup
+
+TTL = 60
+NOW = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+SHA_A = "a" * 64
+SHA_B = "b" * 64
+
+
+class FakeSubmissions:
+    def __init__(self) -> None:
+        self.rows: dict[str, tuple[str, datetime]] = {}
+
+    async def list_expired_ids(self, now: datetime) -> list[str]:
+        return [key for key, (_, expires) in self.rows.items() if expires <= now]
+
+    async def get(self, submission_id: str):
+        return self.rows.get(submission_id)
+
+    async def delete(self, submission_id: str) -> None:
+        self.rows.pop(submission_id, None)
+
+    async def has_image_reference(self, sha256: str) -> bool:
+        return any(sha == sha256 for sha, _ in self.rows.values())
+
+
+class FakeTools:
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    async def delete_for_submission(self, submission_id: str) -> None:
+        self.deleted.append(submission_id)
+
+
+def add(store: FakeSubmissions, root: Path, sha: str, created: datetime) -> str:
+    submission_id = str(uuid4())
+    store.rows[submission_id] = (sha, created + timedelta(seconds=TTL))
+    (root / f"{sha}.bin").write_bytes(b"image")
+    folder = root / "results" / submission_id
+    folder.mkdir(parents=True)
+    (folder / "extracted.txt").write_text("data")
+    return submission_id
+
+
+def clean(store: FakeSubmissions, tools: FakeTools, root: Path) -> CleanupReport:
+    return asyncio.run(
+        run_cleanup(
+            store,
+            tools,
+            upload_dir=root,
+            results_root=root / "results",
+            ttl_seconds=TTL,
+            now=NOW,
+        )
+    )
+
+
+def test_removes_expired_and_keeps_unexpired(tmp_path: Path) -> None:
+    store, tools = FakeSubmissions(), FakeTools()
+    old = add(store, tmp_path, SHA_A, NOW - timedelta(seconds=61))
+    new = add(store, tmp_path, SHA_B, NOW - timedelta(seconds=30))
+
+    report = clean(store, tools, tmp_path)
+
+    assert report == CleanupReport(submissions=1, files=2)
+    assert list(store.rows) == [new]
+    assert tools.deleted == [old]
+    assert not (tmp_path / "results" / old).exists()
+    assert not (tmp_path / f"{SHA_A}.bin").exists()
+    assert (tmp_path / "results" / new / "extracted.txt").exists()
+    assert (tmp_path / f"{SHA_B}.bin").exists()
+
+
+def test_keeps_an_image_another_submission_uses(tmp_path: Path) -> None:
+    store, tools = FakeSubmissions(), FakeTools()
+    add(store, tmp_path, SHA_A, NOW - timedelta(seconds=61))
+    add(store, tmp_path, SHA_A, NOW)
+
+    clean(store, tools, tmp_path)
+
+    assert (tmp_path / f"{SHA_A}.bin").exists()
+
+
+def test_sweeps_folders_without_a_record(tmp_path: Path) -> None:
+    orphan = tmp_path / "results" / str(uuid4())
+    other = tmp_path / "results" / "not-a-submission"
+    for folder in (orphan, other):
+        folder.mkdir(parents=True)
+        (folder / "file").write_text("data")
+
+    report = clean(FakeSubmissions(), FakeTools(), tmp_path)
+
+    assert report == CleanupReport(submissions=1, files=1)
+    assert not orphan.exists()
+    assert other.exists()
+
+
+def test_keeps_the_record_when_files_cannot_be_removed(tmp_path: Path, monkeypatch) -> None:
+    store, tools = FakeSubmissions(), FakeTools()
+    old = add(store, tmp_path, SHA_A, NOW - timedelta(seconds=61))
+
+    def fail(path: Path) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr("app.workers.cleanup.shutil.rmtree", fail)
+
+    assert clean(store, tools, tmp_path) == CleanupReport()
+    assert old in store.rows
+    assert (tmp_path / f"{SHA_A}.bin").exists()
+
+
+def test_removes_only_old_partial_uploads(tmp_path: Path) -> None:
+    stale = tmp_path / ".upload-stale.tmp"
+    active = tmp_path / ".upload-active.tmp"
+    for path, age in ((stale, 7200), (active, 10)):
+        path.write_bytes(b"part")
+        os.utime(path, (NOW.timestamp() - age,) * 2)
+
+    assert clean(FakeSubmissions(), FakeTools(), tmp_path).files == 1
+    assert not stale.exists()
+    assert active.exists()
+
+
+def test_ttl_defaults_to_24_hours_and_is_configurable(monkeypatch) -> None:
+    monkeypatch.delenv("SUBMISSION_TTL_SECONDS", raising=False)
+    assert Settings(_env_file=None).submission_ttl_seconds == 86400
+    monkeypatch.setenv("SUBMISSION_TTL_SECONDS", "60")
+    assert Settings(_env_file=None).submission_ttl_seconds == 60
+
+
+def test_retention_endpoint_reports_the_setting(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "submission_ttl_seconds", 60)
+
+    response = TestClient(app).get("/api/retention")
+
+    assert response.json() == {"ttl_seconds": 60}

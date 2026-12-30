@@ -6,6 +6,7 @@ these classes, which keeps the storage details (collection names, the
 """
 
 from collections.abc import AsyncIterator
+from datetime import datetime
 from uuid import uuid4
 
 from pymongo.asynchronous.database import AsyncDatabase
@@ -61,6 +62,15 @@ class SubmissionRepository:
             {"sha256": sha256}, {"_id": 1}
         )
         return document is not None
+
+    async def list_expired_ids(self, now: datetime) -> list[str]:
+        """Return the ids of submissions whose retention period has ended."""
+        cursor = self._collection.find({"expires_at": {"$lte": now}}, {"_id": 1})
+        return [document["_id"] async for document in cursor]
+
+    async def delete(self, submission_id: str) -> None:
+        """Delete one submission record."""
+        await self._collection.delete_one({"_id": submission_id})
 
     async def set_status(
         self, submission_id: str, status: SubmissionStatus
@@ -166,3 +176,7 @@ class ToolResultRepository:
             {"submission_id": submission_id}
         ).sort("_id", 1)
         return [ToolResult.from_document(document) async for document in cursor]
+
+    async def delete_for_submission(self, submission_id: str) -> None:
+        """Delete every result stored for a submission."""
+        await self._collection.delete_many({"submission_id": submission_id})
