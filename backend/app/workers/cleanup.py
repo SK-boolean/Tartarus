@@ -7,6 +7,7 @@ Run as a long-lived service (see ``docker-compose.yml``):
 import asyncio
 import logging
 import shutil
+import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,19 +33,35 @@ class CleanupReport:
 def _is_submission_id(name: str) -> bool:
     try:
         return str(UUID(name)) == name
-    except ValueError:
+    except (AttributeError, TypeError, ValueError):
         return False
 
 
-def _remove_result_dir(path: Path) -> int | None:
-    """Remove one result folder. Return its file count, or None on failure."""
-    if path.is_symlink() or not path.is_dir():
-        return 0
+def _remove_result_dir(results_root: Path, submission_id: str) -> int | None:
+    """Remove one result folder.
+
+    Return the number of files removed (0 if nothing is there), or None if it
+    is not safe or not possible to remove, so the record must be kept.
+    """
+    if not _is_submission_id(submission_id):
+        logger.warning("Refusing to clean up an invalid submission id: %r", submission_id)
+        return None
+
+    path = results_root / submission_id
     try:
+        mode = path.lstat().st_mode  # does not follow symlinks
+        if not stat.S_ISDIR(mode):
+            logger.warning("Results entry %s is not a directory", submission_id)
+            return None
+        if path.resolve().parent != results_root.resolve():
+            logger.warning("Results %s are outside the results folder", submission_id)
+            return None
         count = sum(1 for item in path.rglob("*") if not item.is_dir())
         shutil.rmtree(path)
+    except FileNotFoundError:
+        return 0
     except OSError as exc:
-        logger.warning("Cannot remove results %s: %s", path.name, type(exc).__name__)
+        logger.warning("Cannot remove results %s: %s", submission_id, type(exc).__name__)
         return None
     return count
 
@@ -79,7 +96,7 @@ async def run_cleanup(
 
     # 1. Expired records. Files go first, so a failure is retried next run.
     for submission_id in await submissions.list_expired_ids(now):
-        count = _remove_result_dir(results_root / submission_id)
+        count = _remove_result_dir(results_root, submission_id)
         if count is None:
             continue
         report.files += count
@@ -91,11 +108,11 @@ async def run_cleanup(
     #    TTL index removed it first. Only folders named like a submission id.
     if results_root.is_dir():
         for folder in results_root.iterdir():
-            if not _is_submission_id(folder.name) or folder.is_symlink():
+            if not _is_submission_id(folder.name):
                 continue
-            if not folder.is_dir() or await submissions.get(folder.name) is not None:
+            if await submissions.get(folder.name) is not None:
                 continue
-            count = _remove_result_dir(folder)
+            count = _remove_result_dir(results_root, folder.name)
             if count is None:
                 continue
             report.files += count

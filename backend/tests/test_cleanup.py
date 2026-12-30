@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings, settings
@@ -118,6 +119,60 @@ def test_keeps_the_record_when_files_cannot_be_removed(tmp_path: Path, monkeypat
     assert clean(store, tools, tmp_path) == CleanupReport()
     assert old in store.rows
     assert (tmp_path / f"{SHA_A}.bin").exists()
+
+
+def test_keeps_the_record_when_a_file_is_at_the_result_path(tmp_path: Path) -> None:
+    store, tools = FakeSubmissions(), FakeTools()
+    submission_id = str(uuid4())
+    store.rows[submission_id] = (SHA_A, NOW)
+    entry = tmp_path / "results" / submission_id
+    entry.parent.mkdir()
+    entry.write_text("unexpected")
+
+    assert clean(store, tools, tmp_path) == CleanupReport()
+    assert submission_id in store.rows
+    assert tools.deleted == []
+    assert entry.exists()
+
+
+@pytest.mark.parametrize("bad_id", ["..", "../outside", "not-a-uuid"])
+def test_never_deletes_paths_built_from_an_invalid_id(tmp_path: Path, bad_id: str) -> None:
+    root = tmp_path / "uploads"
+    for folder in (root / "results" / "not-a-uuid", root / "outside", tmp_path / "outside"):
+        folder.mkdir(parents=True)
+        (folder / "keep.txt").write_text("data")
+    store = FakeSubmissions()
+    store.rows[bad_id] = (SHA_A, NOW)
+
+    assert clean(store, FakeTools(), root) == CleanupReport()
+    assert bad_id in store.rows
+    assert len(list(tmp_path.rglob("keep.txt"))) == 3
+
+
+def test_does_not_follow_a_symlinked_result_folder(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "keep.txt").write_text("data")
+    store = FakeSubmissions()
+    submission_id = str(uuid4())
+    store.rows[submission_id] = (SHA_A, NOW)
+    (tmp_path / "results").mkdir()
+    try:
+        (tmp_path / "results" / submission_id).symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not permitted on this system")
+
+    assert clean(store, FakeTools(), tmp_path) == CleanupReport()
+    assert submission_id in store.rows
+    assert (target / "keep.txt").exists()
+
+
+def test_removes_an_expired_record_that_has_no_result_folder(tmp_path: Path) -> None:
+    store = FakeSubmissions()
+    store.rows[str(uuid4())] = (SHA_A, NOW)
+
+    assert clean(store, FakeTools(), tmp_path) == CleanupReport(submissions=1)
+    assert store.rows == {}
 
 
 def test_removes_only_old_partial_uploads(tmp_path: Path) -> None:
