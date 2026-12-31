@@ -11,6 +11,7 @@ import {
   startUpload,
   validateImageFile,
 } from '../components/uploadHelpers';
+import { retentionUrl } from '../components/retentionUrl';
 
 function formatRetention(seconds) {
   const [size, unit] =
@@ -81,7 +82,8 @@ export default function UploadPage() {
   // Ask the backend how long uploads are kept, so the notice matches its setting
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/retention', { signal: controller.signal })
+    const url = retentionUrl(import.meta.env.VITE_UPLOAD_API_URL);
+    fetch(url, { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => setRetentionSeconds(data?.ttl_seconds ?? null))
       .catch(() => {});

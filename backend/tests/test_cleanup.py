@@ -269,3 +269,27 @@ def test_retention_endpoint_reports_the_setting(monkeypatch) -> None:
     response = TestClient(app).get("/api/retention")
 
     assert response.json() == {"ttl_seconds": 60}
+
+
+def test_counts_files_across_a_partial_failure_and_its_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = FakeSubmissions()
+    old = str(uuid4())
+    store.rows[old] = (SHA_A, NOW - timedelta(seconds=1))
+    folder = tmp_path / "results" / old
+    folder.mkdir(parents=True)
+    (folder / "a.txt").write_text("a")
+    (folder / "b.txt").write_text("b")
+
+    def partial(path: Path) -> None:
+        (path / "a.txt").unlink()
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr("app.workers.cleanup.shutil.rmtree", partial)
+        first = clean(store, FakeTools(), tmp_path)
+    second = clean(store, FakeTools(), tmp_path)
+
+    assert first == CleanupReport(submissions=0, files=1)
+    assert second == CleanupReport(submissions=1, files=1)

@@ -6,7 +6,7 @@ these classes, which keeps the storage details (collection names, the
 """
 
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from pymongo.asynchronous.database import AsyncDatabase
@@ -42,12 +42,17 @@ class SubmissionRepository:
                 # The expiry is part of the filter, so MongoDB checks and
                 # deletes in one step and can never remove a live record.
                 removed = await self._collection.delete_one(
-                    {**fingerprint, "expires_at": {"$lte": submission.created_at}}
+                    {**fingerprint, "expires_at": {"$lte": datetime.now(UTC)}}
                 )
                 if not removed.deleted_count:
                     existing = await self.find_by_fingerprint(**fingerprint)
+                    # It may have expired while it was being looked up.
                     if existing is not None:
-                        return existing
+                        expires_at = existing.expires_at
+                        if expires_at.tzinfo is None:
+                            expires_at = expires_at.replace(tzinfo=UTC)
+                        if expires_at > datetime.now(UTC):
+                            return existing
                 if attempt == 2:
                     raise
         raise AssertionError("unreachable")

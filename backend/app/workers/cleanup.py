@@ -38,33 +38,34 @@ def _is_submission_id(name: str) -> bool:
         return False
 
 
-def _remove_result_dir(results_root: Path, submission_id: str) -> int | None:
+def _remove_result_dir(results_root: Path, submission_id: str) -> tuple[int, bool]:
     """Remove one result folder.
 
-    Return the number of files removed (0 if nothing is there), or None if it
-    is not safe or not possible to remove, so the record must be kept.
+    Return how many files were removed, and whether the folder is gone. When it
+    is not (unsafe or failed removal), the record must be kept.
     """
     if not _is_submission_id(submission_id):
         logger.warning("Refusing to clean up an invalid submission id: %r", submission_id)
-        return None
+        return 0, False
 
     path = results_root / submission_id
     try:
         mode = path.lstat().st_mode  # does not follow symlinks
     except FileNotFoundError:
-        return 0  # the folder itself is missing, so there is nothing to delete
+        return 0, True  # the folder itself is missing, so there is nothing to delete
     except OSError as exc:
         logger.warning("Cannot inspect results %s: %s", submission_id, type(exc).__name__)
-        return None
+        return 0, False
 
+    files: list[Path] = []
     try:
         if not stat.S_ISDIR(mode):
             logger.warning("Results entry %s is not a directory", submission_id)
-            return None
+            return 0, False
         if path.resolve().parent != results_root.resolve():
             logger.warning("Results %s are outside the results folder", submission_id)
-            return None
-        count = sum(1 for item in path.rglob("*") if not item.is_dir())
+            return 0, False
+        files = [item for item in path.rglob("*") if not item.is_dir()]
         shutil.rmtree(path)
     except OSError as exc:
         # A child vanishing mid-delete can stop rmtree with files still left.
@@ -72,12 +73,24 @@ def _remove_result_dir(results_root: Path, submission_id: str) -> int | None:
         try:
             path.lstat()
         except FileNotFoundError:
-            return 0
+            return len(files), True
         except OSError:
             pass  # cannot tell whether it is gone, so keep the record
         logger.warning("Cannot remove results %s: %s", submission_id, type(exc).__name__)
-        return None
-    return count
+        # Count what did go now, because a retry will no longer see those files.
+        return sum(1 for item in files if _is_gone(item)), False
+    return len(files), True
+
+
+def _is_gone(path: Path) -> bool:
+    """Return True only when the file is confirmed to be missing."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _remove_partial_uploads(upload_dir: Path, older_than: float) -> int:
@@ -109,10 +122,10 @@ async def run_cleanup(
 
     # 1. Expired records. Files go first, so a failure is retried next run.
     for submission_id in await submissions.list_expired_ids(now):
-        count = _remove_result_dir(results_root, submission_id)
-        if count is None:
-            continue
+        count, gone = _remove_result_dir(results_root, submission_id)
         report.files += count
+        if not gone:
+            continue
         await tools.delete_for_submission(submission_id)
         # 0 if MongoDB's TTL monitor removed the record after it was listed.
         report.submissions += await submissions.delete(submission_id)
@@ -125,10 +138,10 @@ async def run_cleanup(
                 continue
             if await submissions.get(folder.name) is not None:
                 continue
-            count = _remove_result_dir(results_root, folder.name)
-            if count is None:
-                continue
+            count, gone = _remove_result_dir(results_root, folder.name)
             report.files += count
+            if not gone:
+                continue
             await tools.delete_for_submission(folder.name)
             report.orphan_folders += 1
 
