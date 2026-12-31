@@ -30,8 +30,8 @@ class FakeSubmissions:
     async def get(self, submission_id: str):
         return self.rows.get(submission_id)
 
-    async def delete(self, submission_id: str) -> None:
-        self.rows.pop(submission_id, None)
+    async def delete(self, submission_id: str) -> int:
+        return 1 if self.rows.pop(submission_id, None) else 0
 
     async def has_image_reference(self, sha256: str) -> bool:
         return any(sha == sha256 for sha, _ in self.rows.values())
@@ -103,7 +103,7 @@ def test_sweeps_folders_without_a_record(tmp_path: Path) -> None:
 
     report = clean(FakeSubmissions(), FakeTools(), tmp_path)
 
-    assert report == CleanupReport(submissions=1, files=1)
+    assert report == CleanupReport(submissions=0, files=1, orphan_folders=1)
     assert not orphan.exists()
     assert other.exists()
 
@@ -204,6 +204,44 @@ def test_succeeds_when_the_whole_folder_vanishes_mid_delete(tmp_path: Path, monk
 
     assert clean(store, tools, tmp_path).submissions == 1
     assert old not in store.rows
+
+
+def test_keeps_the_record_when_the_folder_cannot_be_inspected(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store, tools = FakeSubmissions(), FakeTools()
+    old = add(store, tmp_path, SHA_A, NOW - timedelta(seconds=61))
+    target = tmp_path / "results" / old
+    real_lstat = Path.lstat
+
+    def denied_lstat(path: Path):
+        if path == target:
+            raise PermissionError
+        return real_lstat(path)
+
+    def fail(path: Path) -> None:
+        # Access is lost while deleting, so the recheck cannot see the folder.
+        monkeypatch.setattr(Path, "lstat", denied_lstat)
+        raise PermissionError
+
+    monkeypatch.setattr("app.workers.cleanup.shutil.rmtree", fail)
+
+    assert clean(store, tools, tmp_path) == CleanupReport()
+    assert old in store.rows
+    assert tools.deleted == []
+
+
+def test_does_not_count_a_record_already_removed_by_mongodb(tmp_path: Path) -> None:
+    store = FakeSubmissions()
+    add(store, tmp_path, SHA_A, NOW - timedelta(seconds=61))
+
+    async def already_gone(submission_id: str) -> int:
+        store.rows.pop(submission_id)
+        return 0
+
+    store.delete = already_gone
+
+    assert clean(store, FakeTools(), tmp_path) == CleanupReport(submissions=0, files=2)
 
 
 def test_removes_only_old_partial_uploads(tmp_path: Path) -> None:

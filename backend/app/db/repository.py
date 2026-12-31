@@ -25,18 +25,32 @@ class SubmissionRepository:
         self._collection = database[SUBMISSIONS]
 
     async def add(self, submission: Submission) -> Submission:
-        """Store a new submission, or return the existing one on a duplicate."""
+        """Store a new submission, or return the existing unexpired duplicate.
+
+        An expired duplicate that cleanup has not removed yet is replaced.
+        """
         document = submission.to_document()
-        try:
-            await self._collection.insert_one(document)
-        except DuplicateKeyError:
-            existing = await self.find_by_fingerprint(
-                document["sha256"], document["options_hash"]
-            )
-            if existing is None:
-                raise
-            return existing
-        return submission
+        fingerprint = {
+            "sha256": document["sha256"],
+            "options_hash": document["options_hash"],
+        }
+        for attempt in range(3):
+            try:
+                await self._collection.insert_one(document)
+                return submission
+            except DuplicateKeyError:
+                # The expiry is part of the filter, so MongoDB checks and
+                # deletes in one step and can never remove a live record.
+                removed = await self._collection.delete_one(
+                    {**fingerprint, "expires_at": {"$lte": submission.created_at}}
+                )
+                if not removed.deleted_count:
+                    existing = await self.find_by_fingerprint(**fingerprint)
+                    if existing is not None:
+                        return existing
+                if attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
 
     async def get(self, submission_id: str) -> Submission | None:
         """Return one submission, or ``None`` when it does not exist."""
@@ -68,9 +82,10 @@ class SubmissionRepository:
         cursor = self._collection.find({"expires_at": {"$lte": now}}, {"_id": 1})
         return [document["_id"] async for document in cursor]
 
-    async def delete(self, submission_id: str) -> None:
-        """Delete one submission record."""
-        await self._collection.delete_one({"_id": submission_id})
+    async def delete(self, submission_id: str) -> int:
+        """Delete one submission record and return how many were removed."""
+        result = await self._collection.delete_one({"_id": submission_id})
+        return result.deleted_count
 
     async def set_status(
         self, submission_id: str, status: SubmissionStatus

@@ -6,7 +6,6 @@ Run as a long-lived service (see ``docker-compose.yml``):
 
 import asyncio
 import logging
-import os
 import shutil
 import stat
 from dataclasses import dataclass
@@ -29,6 +28,7 @@ MIN_PARTIAL_UPLOAD_AGE_SECONDS = 60 * 60
 class CleanupReport:
     submissions: int = 0
     files: int = 0
+    orphan_folders: int = 0
 
 
 def _is_submission_id(name: str) -> bool:
@@ -69,10 +69,14 @@ def _remove_result_dir(results_root: Path, submission_id: str) -> int | None:
     except OSError as exc:
         # A child vanishing mid-delete can stop rmtree with files still left.
         # Keep the record unless the whole folder is gone.
-        if os.path.lexists(path):
-            logger.warning("Cannot remove results %s: %s", submission_id, type(exc).__name__)
-            return None
-        return 0
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            pass  # cannot tell whether it is gone, so keep the record
+        logger.warning("Cannot remove results %s: %s", submission_id, type(exc).__name__)
+        return None
     return count
 
 
@@ -102,7 +106,6 @@ async def run_cleanup(
     """Run one cleanup pass and report what was removed."""
     now = now or datetime.now(UTC)
     report = CleanupReport()
-    removed_ids: set[str] = set()
 
     # 1. Expired records. Files go first, so a failure is retried next run.
     for submission_id in await submissions.list_expired_ids(now):
@@ -111,8 +114,8 @@ async def run_cleanup(
             continue
         report.files += count
         await tools.delete_for_submission(submission_id)
-        await submissions.delete(submission_id)
-        removed_ids.add(submission_id)
+        # 0 if MongoDB's TTL monitor removed the record after it was listed.
+        report.submissions += await submissions.delete(submission_id)
 
     # 2. Folders whose record is already gone, for example because MongoDB's
     #    TTL index removed it first. Only folders named like a submission id.
@@ -127,7 +130,7 @@ async def run_cleanup(
                 continue
             report.files += count
             await tools.delete_for_submission(folder.name)
-            removed_ids.add(folder.name)
+            report.orphan_folders += 1
 
     # 3. Images that no remaining submission references (shared ones are kept).
     report.files += await reconcile_orphaned_uploads(upload_dir, submissions)
@@ -136,7 +139,6 @@ async def run_cleanup(
     age = max(ttl_seconds, MIN_PARTIAL_UPLOAD_AGE_SECONDS)
     report.files += _remove_partial_uploads(upload_dir, now.timestamp() - age)
 
-    report.submissions = len(removed_ids)
     return report
 
 
@@ -153,8 +155,9 @@ async def cleanup_once() -> CleanupReport:
         ttl_seconds=settings.submission_ttl_seconds,
     )
     logger.info(
-        "Cleanup removed %d submissions and %d files",
+        "Cleanup removed %d submissions, %d orphaned result folders and %d files",
         report.submissions,
+        report.orphan_folders,
         report.files,
     )
     return report

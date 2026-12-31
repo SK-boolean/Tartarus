@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -42,6 +43,9 @@ class FakeCollection:
 
     async def insert_one(self, document: dict[str, Any]) -> None:
         raise DuplicateKeyError("duplicate key")
+
+    async def delete_one(self, query: dict[str, Any]) -> SimpleNamespace:
+        return SimpleNamespace(deleted_count=0)
 
     async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
         self.last_query = query
