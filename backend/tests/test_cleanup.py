@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -173,6 +174,36 @@ def test_removes_an_expired_record_that_has_no_result_folder(tmp_path: Path) -> 
 
     assert clean(store, FakeTools(), tmp_path) == CleanupReport(submissions=1)
     assert store.rows == {}
+
+
+def test_keeps_the_record_when_a_child_vanishes_mid_delete(tmp_path: Path, monkeypatch) -> None:
+    store, tools = FakeSubmissions(), FakeTools()
+    old = add(store, tmp_path, SHA_A, NOW - timedelta(seconds=61))
+
+    def fail(path: Path) -> None:
+        raise FileNotFoundError("child disappeared")
+
+    monkeypatch.setattr("app.workers.cleanup.shutil.rmtree", fail)
+
+    assert clean(store, tools, tmp_path) == CleanupReport()
+    assert old in store.rows
+    assert tools.deleted == []
+    assert (tmp_path / "results" / old / "extracted.txt").exists()
+
+
+def test_succeeds_when_the_whole_folder_vanishes_mid_delete(tmp_path: Path, monkeypatch) -> None:
+    store, tools = FakeSubmissions(), FakeTools()
+    old = add(store, tmp_path, SHA_A, NOW - timedelta(seconds=61))
+    real_rmtree = shutil.rmtree
+
+    def vanish(path: Path) -> None:
+        real_rmtree(path)
+        raise FileNotFoundError("already gone")
+
+    monkeypatch.setattr("app.workers.cleanup.shutil.rmtree", vanish)
+
+    assert clean(store, tools, tmp_path).submissions == 1
+    assert old not in store.rows
 
 
 def test_removes_only_old_partial_uploads(tmp_path: Path) -> None:

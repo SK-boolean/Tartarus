@@ -6,6 +6,7 @@ Run as a long-lived service (see ``docker-compose.yml``):
 
 import asyncio
 import logging
+import os
 import shutil
 import stat
 from dataclasses import dataclass
@@ -50,6 +51,13 @@ def _remove_result_dir(results_root: Path, submission_id: str) -> int | None:
     path = results_root / submission_id
     try:
         mode = path.lstat().st_mode  # does not follow symlinks
+    except FileNotFoundError:
+        return 0  # the folder itself is missing, so there is nothing to delete
+    except OSError as exc:
+        logger.warning("Cannot inspect results %s: %s", submission_id, type(exc).__name__)
+        return None
+
+    try:
         if not stat.S_ISDIR(mode):
             logger.warning("Results entry %s is not a directory", submission_id)
             return None
@@ -58,11 +66,13 @@ def _remove_result_dir(results_root: Path, submission_id: str) -> int | None:
             return None
         count = sum(1 for item in path.rglob("*") if not item.is_dir())
         shutil.rmtree(path)
-    except FileNotFoundError:
-        return 0
     except OSError as exc:
-        logger.warning("Cannot remove results %s: %s", submission_id, type(exc).__name__)
-        return None
+        # A child vanishing mid-delete can stop rmtree with files still left.
+        # Keep the record unless the whole folder is gone.
+        if os.path.lexists(path):
+            logger.warning("Cannot remove results %s: %s", submission_id, type(exc).__name__)
+            return None
+        return 0
     return count
 
 
