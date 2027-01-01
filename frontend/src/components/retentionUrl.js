@@ -5,5 +5,7 @@ export function retentionUrl(uploadUrl) {
   const url = new URL(uploadUrl, 'http://same-origin.invalid');
   const prefix = url.pathname.replace(/\/api(\/.*)?$/, '').replace(/\/+$/, '');
   const path = `${prefix}/api/retention`;
-  return /^https?:\/\//i.test(uploadUrl) ? `${url.origin}${path}` : path;
+  // Keep the backend host, including for protocol-relative URLs (//host/...).
+  const origin = uploadUrl.match(/^(?:https?:)?\/\/[^/?#]+/i)?.[0];
+  return origin ? `${origin}${path}` : path;
 }
